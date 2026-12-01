@@ -255,7 +255,7 @@ export default function Payments() {
       const lastDay = new Date(currentYear, currentMonth + 1, 0).getDate();
       const monthEnd = `${currentYear}-${String(currentMonth + 1).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
 
-      // Query 1: Pembayaran BULANAN bulan berjalan
+      // Query 1: Pembayaran BULANAN bulan berjalan (hanya untuk penghuni yang masih aktif)
       const { data: paymentsMonthly, error: paymentsError } = await supabase
         .from("payments")
         .select(`
@@ -264,17 +264,19 @@ export default function Payments() {
           payment_date,
           periode_mulai,
           periode_selesai,
-          residents (
+          residents!inner (
+            is_active,
             rooms ( room_number )
           )
         `)
         .eq("payment_month", currentMonthName)
+        .eq("residents.is_active", true)
         .filter('payment_date', 'gte', `${currentYear}-01-01`); // Pastikan tahun sama
 
       if (paymentsError) throw paymentsError;
 
-      // Query 2: Pembayaran HARIAN yang periode_mulai atau periode_selesai jatuh di bulan berjalan
-      // (payment_month-nya berformat "Harian: ..." bukan nama bulan, sehingga tidak tertangkap Query 1)
+      // Query 2: Pembayaran HARIAN penghuni aktif yang rentang periode sewa-nya beririsan dengan bulan berjalan
+      // (syarat irisan rentang tanggal: periode_mulai <= monthEnd DAN periode_selesai >= monthStart)
       const { data: paymentsDaily, error: dailyError } = await supabase
         .from("payments")
         .select(`
@@ -282,13 +284,15 @@ export default function Payments() {
           payment_month,
           periode_mulai,
           periode_selesai,
-          residents (
+          residents!inner (
+            is_active,
             rooms ( room_number )
           )
         `)
         .like("payment_month", "Harian:%")
-        .or(`periode_mulai.gte.${monthStart},periode_selesai.lte.${monthEnd}`)
-        .filter('periode_mulai', 'gte', `${currentYear}-01-01`);
+        .eq("residents.is_active", true)
+        .lte("periode_mulai", monthEnd)
+        .gte("periode_selesai", monthStart);
 
       if (dailyError) throw dailyError;
 
