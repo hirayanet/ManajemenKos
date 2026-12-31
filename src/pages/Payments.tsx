@@ -24,7 +24,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { uploadPDFtoSupabase } from '../lib/supabaseUpload';
 import { jsPDFToBlob } from '../lib/pdfUtils';
-import { formatPeriodeSewa } from '../lib/periodeSewa';
+import { formatPeriodeSewa, computeMonthlyPeriodeDates, parseYMD, resolveRentYear } from '../lib/periodeSewa';
 import { format } from "date-fns";
 import { InitialsAvatar } from "@/components/ui/initials-avatar";
 import jsPDF from "jspdf";
@@ -51,6 +51,17 @@ interface Resident {
   full_name: string;
   rooms: { room_number: number };
   entry_date: string; // tanggal masuk penghuni
+}
+
+interface ActivePaymentSummary {
+  payment_date: string;
+  payment_month: string;
+  periode_mulai: string | null;
+  periode_selesai: string | null;
+  residents: {
+    is_active: boolean;
+    rooms: { room_number: number } | null;
+  } | null;
 }
 
 interface Payment {
@@ -80,7 +91,8 @@ export default function Payments() {
   const [shareModal, setShareModal] = useState<{ url: string; text: string } | null>(null);
 
   const [payments, setPayments] = useState<Payment[]>([]);
-  const [residents, setResidents] = useState<Resident[]>([]);
+  const [allActiveResidents, setAllActiveResidents] = useState<Resident[]>([]);
+  const [recentActivePayments, setRecentActivePayments] = useState<ActivePaymentSummary[]>([]);
   const [selectedPayment, setSelectedPayment] = useState<Payment | null>(null);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -109,7 +121,7 @@ export default function Payments() {
     resident_id: "",
     amount: "",
     payment_method: "Transfer Bank",
-    payment_date: new Date().toISOString().split("T")[0],
+    payment_date: toISODate(new Date()),
     payment_month: months[new Date().getMonth()],
   });
   const [paymentType, setPaymentType] = useState<"bulanan" | "harian">("bulanan");
@@ -122,9 +134,6 @@ export default function Payments() {
   const [wifiDevices, setWifiDevices] = useState("1");
   const [wifiFee, setWifiFee] = useState("25000");
   const [roomBasePrice, setRoomBasePrice] = useState("");
-  // State untuk pembayaran di muka (entry_date belum tercapai)
-  const [isAdvancePayment, setIsAdvancePayment] = useState(false);
-  const [advanceEntryDate, setAdvanceEntryDate] = useState<string>("");
 
   const handleToggleWifi = (checked: boolean) => {
     setHasWifiAddon(checked);
@@ -199,13 +208,13 @@ export default function Payments() {
         const lastDay = new Date(parseInt(filterYear), monthIdx + 1, 0).getDate();
         const monthEnd = `${filterYear}-${monthNum}-${String(lastDay).padStart(2, "0")}`;
         query = query.or(
-          `and(payment_month.eq.${filterMonth},payment_date.gte.${yearStart},payment_date.lte.${yearEnd}),` +
+          `and(periode_mulai.is.null,payment_month.eq.${filterMonth},payment_date.gte.${yearStart},payment_date.lte.${yearEnd}),` +
           `and(periode_mulai.gte.${monthStart},periode_mulai.lte.${monthEnd}),` +
           `and(periode_mulai.is.null,payment_month.like.Harian:*${filterMonth}*,payment_date.gte.${yearStart},payment_date.lte.${yearEnd})`
         );
       } else {
         query = query.or(
-          `and(payment_date.gte.${yearStart},payment_date.lte.${yearEnd}),` +
+          `and(periode_mulai.is.null,payment_date.gte.${yearStart},payment_date.lte.${yearEnd}),` +
           `and(periode_mulai.gte.${yearStart},periode_mulai.lte.${yearEnd})`
         );
       }
@@ -236,92 +245,44 @@ export default function Payments() {
     }
   };
 
-  // Hanya tampilkan penghuni yang belum membayar bulan berjalan di menu tambah pembayaran
+  // Muat penghuni aktif + ringkasan pembayaran terbaru agar filter dropdown bisa menyesuaikan bulan sewa secara instan
   const fetchResidents = async () => {
     try {
-      // Ambil semua pembayaran bulan berjalan
-      const today = new Date();
-      const currentMonth = today.getMonth(); // 0-based
-      const currentYear = today.getFullYear();
-      // Nama bulan dalam Bahasa Indonesia sesuai array months
-      const months = [
-        "Januari", "Februari", "Maret", "April", "Mei", "Juni",
-        "Juli", "Agustus", "September", "Oktober", "November", "Desember"
-      ];
-      const currentMonthName = months[currentMonth];
+      const currentYear = new Date().getFullYear();
+      const minDate = `${currentYear - 1}-12-01`;
 
-      // Batas awal dan akhir bulan berjalan (untuk mendeteksi pembayaran harian)
-      const monthStart = `${currentYear}-${String(currentMonth + 1).padStart(2, "0")}-01`;
-      const lastDay = new Date(currentYear, currentMonth + 1, 0).getDate();
-      const monthEnd = `${currentYear}-${String(currentMonth + 1).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+      const [resResult, payResult] = await Promise.all([
+        supabase
+          .from("residents")
+          .select(`
+            id,
+            full_name,
+            rooms (room_number),
+            entry_date
+          `)
+          .eq("is_active", true)
+          .order("full_name"),
+        supabase
+          .from("payments")
+          .select(`
+            payment_date,
+            payment_month,
+            periode_mulai,
+            periode_selesai,
+            residents!inner (
+              is_active,
+              rooms ( room_number )
+            )
+          `)
+          .eq("residents.is_active", true)
+          .or(`payment_date.gte.${minDate},periode_mulai.gte.${minDate}`),
+      ]);
 
-      // Query 1: Pembayaran BULANAN bulan berjalan (hanya untuk penghuni yang masih aktif)
-      const { data: paymentsMonthly, error: paymentsError } = await supabase
-        .from("payments")
-        .select(`
-          resident_id,
-          payment_month,
-          payment_date,
-          periode_mulai,
-          periode_selesai,
-          residents!inner (
-            is_active,
-            rooms ( room_number )
-          )
-        `)
-        .eq("payment_month", currentMonthName)
-        .eq("residents.is_active", true)
-        .filter('payment_date', 'gte', `${currentYear}-01-01`); // Pastikan tahun sama
+      if (resResult.error) throw resResult.error;
+      if (payResult.error) throw payResult.error;
 
-      if (paymentsError) throw paymentsError;
-
-      // Query 2: Pembayaran HARIAN penghuni aktif yang rentang periode sewa-nya beririsan dengan bulan berjalan
-      // (syarat irisan rentang tanggal: periode_mulai <= monthEnd DAN periode_selesai >= monthStart)
-      const { data: paymentsDaily, error: dailyError } = await supabase
-        .from("payments")
-        .select(`
-          resident_id,
-          payment_month,
-          periode_mulai,
-          periode_selesai,
-          residents!inner (
-            is_active,
-            rooms ( room_number )
-          )
-        `)
-        .like("payment_month", "Harian:%")
-        .eq("residents.is_active", true)
-        .lte("periode_mulai", monthEnd)
-        .gte("periode_selesai", monthStart);
-
-      if (dailyError) throw dailyError;
-
-      // Kumpulkan nomor kamar yang sudah memiliki pembayaran bulan berjalan (bulanan ATAU harian)
-      const allPaymentsThisMonth = [...(paymentsMonthly || []), ...(paymentsDaily || [])];
-      const paidRoomNumbers = new Set(
-        allPaymentsThisMonth
-          .map((p: any) => p?.residents?.rooms?.room_number)
-          .filter((n: any) => n !== null && n !== undefined)
-      );
-
-      // Ambil penghuni aktif yang BELUM membayar bulan ini
-      const { data, error } = await supabase
-        .from("residents")
-        .select(`
-          id,
-          full_name,
-          rooms (room_number),
-          entry_date
-        `)
-        .eq("is_active", true)
-        .order("full_name");
-
-      if (error) throw error;
-      // Filter agar seluruh penghuni yang kamarnya sudah bayar bulan ini tidak tampil
-      const filtered = (data || [])
-        .filter((r: any) => !paidRoomNumbers.has(r?.rooms?.room_number))
-        .sort((a: any, b: any) => (a.rooms?.room_number || 0) - (b.rooms?.room_number || 0));
-      setResidents(filtered);
+      setAllActiveResidents(resResult.data || []);
+      setRecentActivePayments((payResult.data as ActivePaymentSummary[]) || []);
     } catch (error) {
       toast({
         title: "Error",
@@ -330,6 +291,71 @@ export default function Payments() {
       });
     }
   };
+
+  // Cek apakah sebuah pembayaran mencakup bulan & tahun sewa tertentu
+  const doesPaymentCoverMonth = (p: ActivePaymentSummary, monthIdx: number, year: number): boolean => {
+    const isDaily = (p.payment_month || "").startsWith("Harian:");
+    if (isDaily) {
+      if (!p.periode_mulai || !p.periode_selesai) return false;
+      const mStart = `${year}-${String(monthIdx + 1).padStart(2, "0")}-01`;
+      const lastDay = new Date(year, monthIdx + 1, 0).getDate();
+      const mEnd = `${year}-${String(monthIdx + 1).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+      return p.periode_mulai <= mEnd && p.periode_selesai >= mStart;
+    }
+
+    if (p.periode_mulai) {
+      const pm = parseYMD(p.periode_mulai);
+      if (pm) return pm.getFullYear() === year && pm.getMonth() === monthIdx;
+    }
+
+    const pMonthIdx = months.indexOf(p.payment_month || "");
+    if (pMonthIdx !== monthIdx) return false;
+    const pBayar = parseYMD(p.payment_date);
+    if (!pBayar) return false;
+    return resolveRentYear(pBayar, pMonthIdx) === year;
+  };
+
+  const paidCurrentMonthRoomNumbers = useMemo(() => {
+    const now = new Date();
+    const curMonthIdx = now.getMonth();
+    const curYear = now.getFullYear();
+    const set = new Set<number>();
+    recentActivePayments.forEach((p) => {
+      const roomNum = p?.residents?.rooms?.room_number;
+      if (roomNum != null && doesPaymentCoverMonth(p, curMonthIdx, curYear)) {
+        set.add(roomNum);
+      }
+    });
+    return set;
+  }, [recentActivePayments]);
+
+  // Daftar penghuni yang ditampilkan di dropdown:
+  // - Mode Harian : semua penghuni aktif tampil (memungkinkan bayar perpanjangan harian meski bulanan sudah lunas)
+  // - Mode Bulanan: hanya sembunyikan kamar yang sudah membayar untuk Bulan Sewa & Tahun Sewa yang sedang dipilih
+  const residents = useMemo(() => {
+    const sorted = allActiveResidents
+      .slice()
+      .sort((a, b) => (a.rooms?.room_number || 0) - (b.rooms?.room_number || 0));
+
+    if (paymentType === "harian") {
+      return sorted;
+    }
+
+    const bayar = parseYMD(formData.payment_date) || new Date();
+    const selectedMonthIdx = months.indexOf(formData.payment_month);
+    const targetMonthIdx = selectedMonthIdx >= 0 ? selectedMonthIdx : new Date().getMonth();
+    const targetYear = resolveRentYear(bayar, targetMonthIdx);
+
+    const paidTargetRoomNumbers = new Set<number>();
+    recentActivePayments.forEach((p) => {
+      const roomNum = p?.residents?.rooms?.room_number;
+      if (roomNum != null && doesPaymentCoverMonth(p, targetMonthIdx, targetYear)) {
+        paidTargetRoomNumbers.add(roomNum);
+      }
+    });
+
+    return sorted.filter((r) => !paidTargetRoomNumbers.has(r?.rooms?.room_number));
+  }, [allActiveResidents, recentActivePayments, paymentType, formData.payment_month, formData.payment_date]);
 
   // Generate and download image kwitansi
   const generateReceiptImage = async (payment: Payment) => {
@@ -457,9 +483,25 @@ export default function Payments() {
         effectivePaymentMonth = `Harian: ${fmt(startDate)} - ${fmt(endDate)}`;
         periodeMulai = toISODate(startDate);
         periodeSelesai = toISODate(endDate);
-      } else if (!months.includes(formData.payment_month)) {
-        // Hindari menyimpan teks "Harian: ..." saat jenis diubah ke bulanan saat edit
-        effectivePaymentMonth = months[new Date().getMonth()];
+      } else {
+        if (!months.includes(formData.payment_month)) {
+          // Hindari menyimpan teks "Harian: ..." saat jenis diubah ke bulanan saat edit
+          effectivePaymentMonth = months[new Date().getMonth()];
+        }
+        // Simpan periode_mulai & periode_selesai untuk bulanan agar filter tahun & laporan akurat lintas tahun
+        const residentEntryDate =
+          allActiveResidents.find((r) => r.id === formData.resident_id)?.entry_date ??
+          selectedPayment?.residents?.entry_date ??
+          null;
+        const monthlyDates = computeMonthlyPeriodeDates(
+          effectivePaymentMonth,
+          formData.payment_date,
+          residentEntryDate
+        );
+        if (monthlyDates) {
+          periodeMulai = toISODate(monthlyDates.mulai);
+          periodeSelesai = toISODate(monthlyDates.selesai);
+        }
       }
 
       const wifiDevicesNum = hasWifiAddon ? (parseInt(wifiDevices) || 0) : 0;
@@ -567,7 +609,7 @@ export default function Payments() {
       resident_id: "",
       amount: "",
       payment_method: "Transfer Bank",
-      payment_date: new Date().toISOString().split("T")[0],
+      payment_date: toISODate(new Date()),
       payment_month: months[new Date().getMonth()],
     });
     setSelectedPayment(null);
@@ -579,14 +621,10 @@ export default function Payments() {
     setWifiDevices("1");
     setWifiFee("25000");
     setRoomBasePrice("");
-    setIsAdvancePayment(false);
-    setAdvanceEntryDate("");
   };
 
   const openEditDialog = (payment: Payment) => {
     setSelectedPayment(payment);
-    setIsAdvancePayment(false);
-    setAdvanceEntryDate("");
     setFormData({
       resident_id: payment.resident_id,
       payment_date: payment.payment_date,
@@ -629,11 +667,11 @@ export default function Payments() {
     setIsDialogOpen(true);
   };
 
-  const openAddDialog = async () => {
+  const openAddDialog = () => {
     resetForm();
-    // Lazy load daftar penghuni hanya saat dibutuhkan
-    await fetchResidents();
     setIsDialogOpen(true);
+    // Lazy load daftar penghuni hanya saat dibutuhkan
+    fetchResidents();
   };
 
   const paymentsSorted = useMemo(() =>
@@ -704,7 +742,7 @@ export default function Payments() {
                 <SelectValue placeholder="Pilih Tahun" />
               </SelectTrigger>
               <SelectContent>
-                {Array.from({ length: 5 }, (_, i) => (new Date().getFullYear() - i).toString()).map((year) => (
+                {Array.from({ length: 6 }, (_, i) => (new Date().getFullYear() + 1 - i).toString()).map((year) => (
                   <SelectItem key={year} value={year}>
                     {year}
                   </SelectItem>
@@ -712,7 +750,7 @@ export default function Payments() {
               </SelectContent>
             </Select>
           </div>
-          <Button onClick={() => { openAddDialog(); setIsDialogOpen(true); }} className="bg-primary hover:bg-primary/90">
+          <Button onClick={openAddDialog} className="bg-primary hover:bg-primary/90">
             <PlusCircle className="mr-2 h-4 w-4" />
             Tambah Pembayaran
           </Button>
@@ -758,7 +796,34 @@ export default function Payments() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="resident_id">Penghuni</Label>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <Label htmlFor="resident_id">Penghuni</Label>
+                  {!selectedPayment && paymentType === "bulanan" && (() => {
+                    const now = new Date();
+                    const curIdx = now.getMonth();
+                    const curName = months[curIdx];
+                    const nextIdx = (curIdx + 1) % 12;
+                    const nextName = months[nextIdx];
+                    const nextYr = curIdx === 11 ? now.getFullYear() + 1 : now.getFullYear();
+                    const isCurrent = formData.payment_month === curName;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFormData((prev) => ({
+                            ...prev,
+                            payment_month: isCurrent ? nextName : curName,
+                          }))
+                        }
+                        className="text-xs font-medium text-blue-600 hover:text-blue-700 hover:underline cursor-pointer"
+                      >
+                        {isCurrent
+                          ? `Bayar bulan depan (${nextName} ${nextYr})?`
+                          : `Sewa: ${formData.payment_month} · Kembali ke ${curName}`}
+                      </button>
+                    );
+                  })()}
+                </div>
                 {selectedPayment ? (
                   <Input
                     id="resident_name"
@@ -781,10 +846,8 @@ export default function Payments() {
                       setRoomBasePrice(basePrice > 0 ? basePrice.toString() : "");
                       const total = basePrice + (hasWifiAddon ? (parseFloat(wifiFee) || 0) : 0);
 
-                      // Deteksi pembayaran di muka: jika entry_date penghuni belum tercapai hari ini atau tanggal bayar
+                      // Deteksi pembayaran di muka untuk penghuni BARU yang entry_date-nya belum tercapai
                       let suggestedMonth = formData.payment_month;
-                      let advance = false;
-                      let entryDateStr = "";
                       if (selectedResident?.entry_date) {
                         const entryParts = selectedResident.entry_date.split("-").map(Number);
                         if (entryParts.length === 3) {
@@ -794,20 +857,17 @@ export default function Payments() {
                           const bayarParts = formData.payment_date ? formData.payment_date.split("-").map(Number) : [];
                           const bayarDate = bayarParts.length === 3 ? new Date(bayarParts[0], bayarParts[1] - 1, bayarParts[2]) : today;
                           if (entryDate > today || entryDate > bayarDate) {
-                            // Bayar di muka — otomatis set bulan sewa ke bulan masuk
-                            advance = true;
-                            entryDateStr = selectedResident.entry_date;
                             const bulanMasuk = months[entryParts[1] - 1];
-                            suggestedMonth = bulanMasuk;
-                            toast({
-                              title: "📅 Pembayaran Di Muka",
-                              description: `Penghuni baru mulai sewa tanggal ${entryParts[2]} ${bulanMasuk} ${entryParts[0]}. Bulan sewa otomatis disesuaikan ke ${bulanMasuk}.`,
-                            });
+                            if (suggestedMonth !== bulanMasuk) {
+                              suggestedMonth = bulanMasuk;
+                              toast({
+                                title: "📅 Pembayaran Di Muka",
+                                description: `Penghuni baru mulai sewa tanggal ${entryParts[2]} ${bulanMasuk} ${entryParts[0]}. Bulan sewa otomatis disesuaikan ke ${bulanMasuk}.`,
+                              });
+                            }
                           }
                         }
                       }
-                      setIsAdvancePayment(advance);
-                      setAdvanceEntryDate(entryDateStr);
                       setFormData({ ...formData, resident_id: value, amount: total > 0 ? total.toString() : "", payment_month: suggestedMonth });
                     }}
                   >
@@ -815,34 +875,50 @@ export default function Payments() {
                       <SelectValue placeholder="Pilih penghuni" />
                     </SelectTrigger>
                     <SelectContent>
-                      {residents.map((resident) => {
-                        // Format entry_date ISO → "1 Desember 2026" jika penghuni belum masuk
-                        const advanceLabel = (() => {
-                          if (!resident.entry_date) return null;
-                          const p = resident.entry_date.split("-").map(Number);
-                          if (p.length !== 3) return null;
-                          const d = new Date(p[0], p[1] - 1, p[2]);
-                          const now = new Date();
-                          now.setHours(0, 0, 0, 0);
-                          if (d <= now) return null;
-                          return `${p[2]} ${months[p[1] - 1]} ${p[0]}`;
-                        })();
-                        return (
-                          <SelectItem key={resident.id} value={resident.id}>
-                            {resident.full_name} - Kamar {resident.rooms.room_number}
-                            {advanceLabel && (
-                              <span className="ml-1 text-xs text-blue-600 font-medium">
-                                (Mulai: {advanceLabel})
-                              </span>
-                            )}
-                            {getRoomPrice(resident.rooms.room_number) > 0 && (
-                              <span className="ml-1 text-muted-foreground">
-                                (Rp {getRoomPrice(resident.rooms.room_number).toLocaleString("id-ID")})
-                              </span>
-                            )}
-                          </SelectItem>
-                        );
-                      })}
+                      {residents.length === 0 ? (
+                        <div className="px-3 py-2 text-xs text-muted-foreground">
+                          Semua penghuni sudah lunas untuk bulan {formData.payment_month}.
+                        </div>
+                      ) : (
+                        residents.map((resident) => {
+                          // Format entry_date ISO → "1 Desember 2026" jika penghuni baru belum masuk
+                          const advanceLabel = (() => {
+                            if (!resident.entry_date) return null;
+                            const p = resident.entry_date.split("-").map(Number);
+                            if (p.length !== 3) return null;
+                            const d = new Date(p[0], p[1] - 1, p[2]);
+                            const now = new Date();
+                            now.setHours(0, 0, 0, 0);
+                            if (d <= now) return null;
+                            return `${p[2]} ${months[p[1] - 1]} ${p[0]}`;
+                          })();
+                          const curMonthShort = months[new Date().getMonth()].slice(0, 3);
+                          const isPaidCurMonth = paidCurrentMonthRoomNumbers.has(resident.rooms?.room_number);
+                          const showPaidBadge =
+                            isPaidCurMonth &&
+                            (paymentType === "harian" || formData.payment_month !== months[new Date().getMonth()]);
+                          return (
+                            <SelectItem key={resident.id} value={resident.id}>
+                              {resident.full_name} - Kamar {resident.rooms.room_number}
+                              {advanceLabel && (
+                                <span className="ml-1 text-xs text-blue-600 font-medium">
+                                  (Mulai: {advanceLabel})
+                                </span>
+                              )}
+                              {showPaidBadge && (
+                                <span className="ml-1 text-xs text-emerald-600 font-medium">
+                                  (Lunas {curMonthShort})
+                                </span>
+                              )}
+                              {getRoomPrice(resident.rooms.room_number) > 0 && (
+                                <span className="ml-1 text-muted-foreground">
+                                  (Rp {getRoomPrice(resident.rooms.room_number).toLocaleString("id-ID")})
+                                </span>
+                              )}
+                            </SelectItem>
+                          );
+                        })
+                      )}
                     </SelectContent>
                   </Select>
                 )}

@@ -26,7 +26,7 @@ export interface PeriodeSewaInput {
   periode_selesai?: string | null;
 }
 
-const parseYMD = (s?: string | null): Date | null => {
+export const parseYMD = (s?: string | null): Date | null => {
   if (!s) return null;
   const parts = s.split("-").map((v) => parseInt(v, 10));
   if (parts.length !== 3 || parts.some((v) => Number.isNaN(v))) return null;
@@ -35,6 +35,38 @@ const parseYMD = (s?: string | null): Date | null => {
   if (d.getFullYear() !== parts[0] || d.getMonth() !== parts[1] - 1 || d.getDate() !== parts[2]) return null;
   return d;
 };
+
+/**
+ * Menentukan tahun sewa yang tepat dari tanggal bayar dan indeks bulan sewa (0-11).
+ * Menangani pembayaran lintas tahun:
+ * - Bayar di akhir tahun (mis. Nov/Des 2026) untuk awal tahun depan (Jan/Feb 2027) -> +1 tahun
+ * - Bayar di awal tahun (mis. Jan/Feb 2027) untuk akhir tahun lalu (Nov/Des 2026) -> -1 tahun
+ */
+export function resolveRentYear(bayar: Date, rentMonthIdx: number): number {
+  let rentYear = bayar.getFullYear();
+  if (bayar.getMonth() - rentMonthIdx > 6) rentYear += 1;
+  else if (rentMonthIdx - bayar.getMonth() > 6) rentYear -= 1;
+  return rentYear;
+}
+
+/**
+ * Menghitung tanggal mulai & selesai (YYYY-MM-DD) untuk pembayaran bulanan.
+ */
+export function computeMonthlyPeriodeDates(
+  paymentMonthName: string,
+  paymentDateStr?: string | null,
+  entryDateStr?: string | null
+): { mulai: Date; selesai: Date; rentYear: number } | null {
+  const rentMonth = BULAN_MAP[paymentMonthName || ""];
+  const bayar = parseYMD(paymentDateStr);
+  const masuk = parseYMD(entryDateStr);
+  if (rentMonth === undefined || !bayar || !masuk) return null;
+
+  const rentYear = resolveRentYear(bayar, rentMonth);
+  const mulai = new Date(rentYear, rentMonth, masuk.getDate());
+  const selesai = new Date(rentYear, rentMonth + 1, masuk.getDate());
+  return { mulai, selesai, rentYear };
+}
 
 const fmtTgl = (d: Date) => `${d.getDate()} ${BULAN_ID[d.getMonth()]} ${d.getFullYear()}`;
 
@@ -56,25 +88,9 @@ export function formatPeriodeSewa(input: PeriodeSewaInput): string {
   }
 
   // 3) Bulanan: rentang mengikuti tanggal masuk penghuni
-  const rentMonth = BULAN_MAP[payment_month || ""];
-  const bayar = parseYMD(input.payment_date);
-  const masuk = parseYMD(input.entry_date);
-  if (rentMonth !== undefined && bayar && masuk) {
-    let rentYear = bayar.getFullYear();
-
-    // Koreksi tahun jika bulan bayar berbeda dengan bulan sewa:
-    // - Bayar Desember untuk Januari tahun depan
-    if (bayar.getMonth() === 11 && rentMonth === 0) rentYear += 1;
-    // - Bayar Januari untuk Desember tahun lalu
-    else if (bayar.getMonth() === 0 && rentMonth === 11) rentYear -= 1;
-    // - Bayar di bulan sebelumnya untuk bulan berikutnya (misal: bayar 31 Okt untuk November)
-    //   Tidak perlu koreksi tahun jika masih dalam satu tahun yang sama, namun
-    //   jika bayar di Desember-akhir untuk bulan sewa dengan indeks lebih kecil sudah ditangani di atas.
-    // Tidak ada koreksi tambahan yang diperlukan — bayar Okt untuk Nov = tahun sama ✓
-
-    const tglMulai = new Date(rentYear, rentMonth, masuk.getDate());
-    const tglSelesai = new Date(rentYear, rentMonth + 1, masuk.getDate());
-    return `${fmtTgl(tglMulai)} - ${fmtTgl(tglSelesai)}`;
+  const monthly = computeMonthlyPeriodeDates(payment_month, input.payment_date, input.entry_date);
+  if (monthly) {
+    return `${fmtTgl(monthly.mulai)} - ${fmtTgl(monthly.selesai)}`;
   }
 
   return payment_month || "-";

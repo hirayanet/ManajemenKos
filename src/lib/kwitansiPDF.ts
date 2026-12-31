@@ -82,11 +82,10 @@ export async function generateKwitansiPDF(
       bulanSewa && monthsMap[bulanSewa] !== undefined ? monthsMap[bulanSewa] : bayar.getMonth();
 
     let rentYear = bayar.getFullYear();
-    // Bayar Desember untuk Januari tahun depan
-    if (bayar.getMonth() === 11 && rentMonth === 0) rentYear += 1;
-    // Bayar Januari untuk Desember tahun lalu
-    else if (bayar.getMonth() === 0 && rentMonth === 11) rentYear -= 1;
-    // Kasus lain (misal bayar akhir bulan untuk bulan berikutnya): tahun sama, tidak perlu koreksi
+    // Bayar akhir tahun untuk awal tahun depan (mis. Nov/Des untuk Jan/Feb)
+    if (bayar.getMonth() - rentMonth > 6) rentYear += 1;
+    // Bayar awal tahun untuk akhir tahun lalu (mis. Jan/Feb untuk Nov/Des)
+    else if (rentMonth - bayar.getMonth() > 6) rentYear -= 1;
 
     const mulai = new Date(rentYear, rentMonth, masuk.getDate());
     const akhir = new Date(rentYear, rentMonth + 1, masuk.getDate());

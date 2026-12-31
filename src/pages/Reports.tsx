@@ -39,7 +39,7 @@ export default function Reports() {
     "Juli", "Agustus", "September", "Oktober", "November", "Desember"
   ];
 
-  const years = Array.from({ length: 5 }, (_, i) => (new Date().getFullYear() - i).toString());
+  const years = Array.from({ length: 6 }, (_, i) => (new Date().getFullYear() + 1 - i).toString());
 
   useEffect(() => {
     fetchReportData();
